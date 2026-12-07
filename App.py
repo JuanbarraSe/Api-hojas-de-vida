@@ -50,54 +50,55 @@ def probar_data():
     
 @app.route("/api/registrarusuario", methods=["POST"])
 def registroUsuario():
-    datos = request.get_json()
+    datos = request.get_json() or {}
 
-    nombre = datos.get("nombre")
-    correo = datos.get("correo")
-    password = datos.get("password")
+    nombre   = (datos.get("nombre") or "").strip()
+    correo   = (datos.get("correo") or "").strip().lower()
+    password = datos.get("password") or ""
+    rol      = datos.get("rol") or ""
+
+    # Validaciones
+    if not nombre or not correo or not password or not rol:
+        return jsonify({"mensaje": "Todos los campos son obligatorios"}), 400
+
+    if rol not in ("Aprendiz", "Reclutador"):
+        return jsonify({"mensaje": "Rol no válido"}), 400
+
+    if len(password) < 8:
+        return jsonify({"mensaje": "La contraseña debe tener mínimo 8 caracteres"}), 400
 
     conexion = conectar_bd()
     cursor = conexion.cursor()
 
-    # Verificar si el correo ya existe
-    sqlbuscar = "SELECT id FROM usuarios WHERE Correo = %s"
-    cursor.execute(sqlbuscar, (correo,))
-    usuario = cursor.fetchone()
+    try:
+        # Verificar si el correo ya existe
+        cursor.execute("SELECT id FROM usuarios WHERE Correo = %s", (correo,))
+        if cursor.fetchone():
+            return jsonify({"mensaje": "El correo ya está registrado"}), 409
 
-    if usuario:
+        # Guardar usuario
+        sql = """INSERT INTO usuarios (Nombre, Correo, password, rol, estado)
+                 VALUES (%s, %s, %s, %s, %s)"""
+        password_hash = generate_password_hash(password)
+        cursor.execute(sql, (nombre, correo, password_hash, rol, 1))
+        conexion.commit()
+
+        return jsonify({"mensaje": "Usuario registrado correctamente"}), 201
+
+    finally:
         cursor.close()
         conexion.close()
-
-        return jsonify({
-            "mensaje": "El correo ya está registrado"
-        })
-
-    # Guardar usuario
-    sql = """INSERT INTO usuarios (Nombre, Correo, password, rol, estado) VALUES (%s, %s, %s, %s, %s)"""
-
-    password_hash = generate_password_hash(password)
-    valores = (nombre, correo, password_hash, "usuario", 1)
-
-    cursor.execute(sql, valores)
-    conexion.commit()
-
-    cursor.close()
-    conexion.close()
-
-    return jsonify({
-        "mensaje": "Usuario registrado correctamente"
-    })
-
-@app.route("/api/login/", methods=["POST"])
+        
+@app.route("/api/login", methods=["POST"])
 def login():
     datos = request.get_json()
     if not datos:
-        return jsonify({"Mensaje":"Datos incompletos"}), 400
+        return jsonify({"mensaje":"Datos incompletos"}), 400
 
-    Correo = datos.get("Correo","").strip().lower()
+    correo = datos.get("correo","").strip().lower()
     password = datos.get("password","")
 
-    if not Correo or not password:
+    if not correo or not password:
         return jsonify ({"Mensaje": "Ingrese correo y contraseña"}), 400
 
     conexion = conectar_bd()
@@ -105,10 +106,10 @@ def login():
     try:
         #Buscar usuario por correo
         sql = "SELECT id, Nombre, Correo, password, rol, Estado FROM Usuarios WHERE LOWER(TRIM(Correo)) = %s"
-        cursor.execute(sql,(Correo,))
+        cursor.execute(sql,(correo,))
         usuario = cursor.fetchone()
 
-        print("Correo buscado:", repr(Correo))
+        print("Correo buscado:", repr(correo))
         print("Usuario encontrado:", usuario is not None)
         if usuario:
             print("Clave coincide:", check_password_hash(usuario["password"], password))
@@ -141,45 +142,144 @@ def login():
         cursor.close()
         conexion.close()
 
-@app.route("/api/registrohv", methods = ["POST"])
+
+
+@app.route("/api/registrohv", methods=["POST"])
+@jwt_required()
 def registrohojavida():
+
+    usuario_id = int(get_jwt_identity())
+    datos = request.get_json() or {}
+
     conexion = conectar_bd()
     cursor = conexion.cursor()
-    datos = request.json
 
-    #Consultar si el correo ya existe
-    buscar = "SELECT id,Nombre  from hojas_vida where correo = %s"
-    cursor.execute(buscar,(datos["correo"],))
-    usu = cursor.fetchone()
-    if usu:
+    try:
+        correo = (datos.get("correo") or "").strip().lower()
+
+        if not correo:
+            return jsonify({"Mensaje": "El correo es obligatorio"}), 400
+
+        # Comprobar que el usuario exista
+        cursor.execute(
+            "SELECT Correo FROM usuarios WHERE id = %s",
+            (usuario_id,)
+        )
+        usuario = cursor.fetchone()
+
+        if not usuario:
+            return jsonify({"Mensaje": "Usuario no encontrado"}), 404
+
+        # Buscar si ya existe una hoja con ese correo
+        cursor.execute("""
+            SELECT id, Usuario_id
+            FROM hojas_vida
+            WHERE LOWER(TRIM(Correo)) = %s
+        """, (correo,))
+
+        hoja_existente = cursor.fetchone()
+
+        if hoja_existente:
+
+            id_hoja = hoja_existente[0]
+            propietario_id = hoja_existente[1]
+
+            # Si no tiene propietario, vincularla
+            if propietario_id is None:
+
+                # Comprobar que el correo pertenezca
+                # a la cuenta que inició sesión
+                correo_usuario = usuario[0].strip().lower()
+
+                if correo_usuario != correo:
+                    return jsonify({
+                        "Mensaje": "El correo de la hoja de vida no coincide con la cuenta que inició sesión"
+                    }), 403
+
+                cursor.execute("""
+                    UPDATE hojas_vida
+                    SET Usuario_id = %s
+                    WHERE id = %s AND Usuario_id IS NULL
+                """, (usuario_id, id_hoja))
+
+                if cursor.rowcount != 1:
+                    conexion.rollback()
+                    return jsonify({
+                        "Mensaje": "No fue posible vincular la hoja de vida"
+                    }), 409
+
+                conexion.commit()
+
+                return jsonify({
+                    "Mensaje": "Hoja de vida existente vinculada correctamente",
+                    "id": id_hoja,
+                    "Usuario_id": usuario_id
+                }), 200
+
+            # Si ya pertenece a ese usuario
+            if int(propietario_id) == usuario_id:
+                return jsonify({
+                    "Mensaje": "Tu hoja de vida ya está registrada"
+                }), 409
+
+            # Si pertenece a otra persona
+            return jsonify({
+                "Mensaje": "El correo ya está asociado a otro usuario"
+            }), 409
+
+        # Comprobar que el usuario no tenga otra hoja
+        cursor.execute("""
+            SELECT id
+            FROM hojas_vida
+            WHERE Usuario_id = %s
+        """, (usuario_id,))
+
+        if cursor.fetchone():
+            return jsonify({
+                "Mensaje": "Ya tienes una hoja de vida registrada"
+            }), 409
+
+        # Crear una hoja de vida nueva
+        sql = """
+            INSERT INTO hojas_vida
+            (Nombre, Ciudad, Edad, Correo, Fotografia,
+             Programa, Ficha, Jornada, Usuario_id)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+        """
+
+        valores = (
+            datos["nombre"],
+            datos["ciudad"],
+            datos["edad"],
+            correo,
+            datos.get("fotografia"),
+            datos["programa"],
+            datos["ficha"],
+            datos["jornada"],
+            usuario_id
+        )
+
+        cursor.execute(sql, valores)
+        conexion.commit()
+
+        return jsonify({
+            "Mensaje": "Hoja de vida creada correctamente",
+            "id": cursor.lastrowid,
+            "Usuario_id": usuario_id
+        }), 201
+
+    except Exception as e:
+        conexion.rollback()
+        print("Error al registrar hoja de vida:", e)
+        return jsonify({
+            "Mensaje": "Error al registrar la hoja de vida"
+        }), 500
+
+    finally:
         cursor.close()
         conexion.close()
 
-        return{
-            "Mensaje" : "El usuario ya existe"
-        }
-    
-    sql = "INSERT INTO hojas_vida(nombre,ciudad,edad,correo,fotografia,programa,ficha,jornada) values (%s,%s,%s,%s,%s,%s,%s,%s)"
-    valor = (datos["nombre"],
-             datos["ciudad"],
-             datos["edad"],
-             datos["correo"],
-             datos.get("fotografia"),
-             datos["programa"],
-             datos["ficha"],
-             datos["jornada"])
 
-    cursor.execute(sql,valor)
-    conexion.commit()
-
-    #Manejo del id de la hoja de vida
-    id_generado = cursor.lastrowid
-
-    cursor.close()
-    conexion.close()
-    return{
-        "Mensaje":"Hoja de vida creada correctamente","id":id_generado
-    }
 
 @app.route("/api/hojas-vida/<int:id>")
 @jwt_required()
@@ -254,7 +354,28 @@ def listar_hojasvida():
         # El reclutador ve todas (igual que ya te funciona)
         if rol == "reclutador":
             cursor.execute("SELECT * FROM hojas_vida")
-            return jsonify(cursor.fetchall()), 200
+            hojas_vida = cursor.fetchall()
+            
+            cursor.execute("SELECT * FROM Estudios")
+            estudios = cursor.fetchall()
+
+            cursor.execute("SELECT * FROM Cursos")
+            cursos = cursor.fetchall()
+
+            cursor.execute("SELECT * FROM Experiencias")
+            experiencias = cursor.fetchall()
+
+            # Cada experiencia lleva sus habilidades
+            cursor.execute("SELECT * FROM Habilidades")
+            habilidades = cursor.fetchall()
+
+            return jsonify({
+                "Datos_personales": hojas_vida,
+                "Estudios": estudios,
+                "Cursos": cursos,
+                "Experiencias": experiencias,
+                "Habilidades": habilidades
+            }), 200
 
         # El aprendiz ve su hoja completa
         if rol == "aprendiz":
@@ -271,25 +392,25 @@ def listar_hojasvida():
 
             hv_id = hoja_vida["id"]
 
-            cursor.execute("SELECT * FROM Estudios WHERE hoja_vida_id = %s", (hv_id,))
+            cursor.execute("SELECT * FROM Estudios")
             estudios = cursor.fetchall()
 
-            cursor.execute("SELECT * FROM Cursos WHERE hoja_vida_id = %s", (hv_id,))
+            cursor.execute("SELECT * FROM Cursos")
             cursos = cursor.fetchall()
 
-            cursor.execute("SELECT * FROM Experiencias WHERE hoja_vida_id = %s", (hv_id,))
+            cursor.execute("SELECT * FROM Experiencias")
             experiencias = cursor.fetchall()
 
             # Cada experiencia lleva sus habilidades
-            for exp in experiencias:
-                cursor.execute("SELECT * FROM Habilidades WHERE experiencia_id = %s", (exp["id"],))
-                exp["Habilidades"] = cursor.fetchall()
+            cursor.execute("SELECT * FROM Habilidades")
+            habilidades = cursor.fetchall()
 
             return jsonify({
                 "Datos_personales": hoja_vida,
                 "Estudios": estudios,
                 "Cursos": cursos,
-                "Experiencias": experiencias
+                "Experiencias": experiencias,
+                "Habilidades": habilidades
             }), 200
 
         return jsonify({"Mensaje": "Rol no autorizado"}), 403
@@ -319,24 +440,45 @@ def obtener_hvida(id):
     return datos
 
 @app.route("/api/eliminarhv/<int:id>", methods=["DELETE"])
+@jwt_required()
 def eliminarhojavida(id):
+    usuario_id = int(get_jwt_identity())
+    rol = get_jwt().get("rol").lower()
+
+    #El reclutador no puede modifcar hojas de vida
+    if rol == "reclutador":
+        return jsonify({"Mensaje": "No tienes permiso para eliminar hojas de vida"}), 403
+
     conexion = conectar_bd()
     cursor = conexion.cursor(dictionary=True)
+    try:
+        cursor.execute("SELECT * FROM hojas_vida WHERE id = %s AND Usuario_id = %s", (id,usuario_id))
+        existe = cursor.fetchone()
 
-    sql = "DELETE FROM hojas_vida where id = %s"
-    cursor.execute(sql,(id,))
+        if existe is None:
+            return jsonify({"Mensaje": "No se encontro la hoja de vida"}), 404
 
-    if cursor.rowcount == 0:
+        cursor.execute("""DELETE FROM Habilidades WHERE experiencia_id IN (SELECT id FROM Experiencias WHERE hoja_vida_id = %s)""", (id,))
+
+        cursor.execute("DELETE FROM Experiencias WHERE hoja_vida_id = %s", (id,))
+        cursor.execute("DELETE FROM Estudios WHERE hoja_vida_id = %s", (id,))
+        cursor.execute("DELETE FROM Cursos WHERE hoja_vida_id = %s", (id,))
+        
+        sql = "DELETE FROM hojas_vida where id = %s AND Usuario_id = %s"
+        cursor.execute(sql,(id, usuario_id))
+
+        conexion.commit()
+        return jsonify({
+            "Mensaje" : "hoja de vida eliminada satisfactoriamente"
+        })
+    except Exception as e:
+        conexion.rollback()
+        print("Error al eliminar la hoja de vida:", e)
+        raise
+
+    finally:
         cursor.close()
         conexion.close()
-        return{
-            "Mensaje": "No se encontro la hoja de vida"
-        }
-    conexion.commit()
-    cursor.close()
-    return{
-        "Mensaje" : "hoja de vida eliminada satisfactoriamente"
-    }
 
 @app.route("/api/actualizarhv/<int:id>", methods=["PUT"])
 def actualizarhojavida(id):
